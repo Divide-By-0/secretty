@@ -27,11 +27,12 @@ type candidate struct {
 }
 
 type compiledRule struct {
-	rule     config.Rule
-	re       *regexp.Regexp
-	group    int
-	severity int
-	keywords []string
+	rule               config.Rule
+	re                 *regexp.Regexp
+	group              int
+	severity           int
+	keywords           []string
+	skipWithoutContext bool
 }
 
 type typedDetector struct {
@@ -77,11 +78,12 @@ func NewEngine(cfg config.Config) *Engine {
 			continue
 		}
 		engine.regexRules = append(engine.regexRules, compiledRule{
-			rule:     rule,
-			re:       regexp.MustCompile(rule.Regex.Pattern),
-			group:    rule.Regex.Group,
-			severity: severityRank(rule.Severity),
-			keywords: lowerKeywords(rule.ContextKeywords),
+			rule:               rule,
+			re:                 regexp.MustCompile(rule.Regex.Pattern),
+			group:              rule.Regex.Group,
+			severity:           severityRank(rule.Severity),
+			keywords:           lowerKeywords(rule.ContextKeywords),
+			skipWithoutContext: asciiContextKeywords(rule.ContextKeywords),
 		})
 	}
 
@@ -124,8 +126,20 @@ func (e *Engine) findRegexMatches(text []byte) []candidate {
 		return nil
 	}
 	str := string(text)
+	var lower string
 	var out []candidate
 	for _, rule := range e.regexRules {
+		// Context is required by the existing post-match check. If it is absent
+		// even from the entire input, this regex cannot yield an accepted match.
+		// Keep the original 64-byte proximity check for candidates that survive.
+		if rule.skipWithoutContext {
+			if lower == "" {
+				lower = strings.ToLower(str)
+			}
+			if !containsKeyword(lower, rule.keywords) {
+				continue
+			}
+		}
 		indices := rule.re.FindAllStringSubmatchIndex(str, -1)
 		for _, idx := range indices {
 			start, end := captureBounds(idx, rule.group)
@@ -336,4 +350,32 @@ func severityRank(severity types.Severity) int {
 	default:
 		return 0
 	}
+}
+
+// A context window can split a UTF-8 rune and create RuneError bytes when
+// lowercased. Only ASCII keywords can safely be ruled out using the full text;
+// arbitrary Unicode/custom contexts retain the original matching path.
+func asciiContextKeywords(keywords []string) bool {
+	found := false
+	for _, keyword := range keywords {
+		if keyword == "" {
+			continue
+		}
+		found = true
+		for _, r := range keyword {
+			if r > 127 {
+				return false
+			}
+		}
+	}
+	return found
+}
+
+func containsKeyword(text string, keywords []string) bool {
+	for _, keyword := range keywords {
+		if strings.Contains(text, keyword) {
+			return true
+		}
+	}
+	return false
 }
